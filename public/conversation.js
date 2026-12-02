@@ -6,16 +6,6 @@ const audio = new Audio();
 const history = [];
 const UPLOAD_RATE = 16000;
 const voiceSelect = document.querySelector('#voiceSelect');
-// Storage can be blocked (private windows); the selector then simply starts on the default voice.
-try {
-  const savedVoice = localStorage.getItem('voice');
-  if (savedVoice && [...voiceSelect.options].some(option => option.value === savedVoice)) voiceSelect.value = savedVoice;
-} catch { /* keep the default */ }
-voiceSelect.addEventListener('change', () => {
-  try { localStorage.setItem(liveVoice ? 'liveVoice' : 'voice', voiceSelect.value); } catch { /* not remembered */ }
-  // A live conversation keeps its voice until it reconnects, so changing it reconnects at once.
-  if (liveVoice) { if (call) { stop(); start(); } } else fetch(greetingUrl()).catch(() => {});
-});
 let active = false;
 let session = 0;
 let turn = 0;
@@ -353,22 +343,17 @@ async function answer(recording, currentTurn, useLive = false) {
 // model hears the microphone, answers with its own voice and stops when interrupted, with no
 // transcription or separate voice step in between. The turn-by-turn code above stays as the
 // fallback for when live voice is not configured or fails to connect.
-const LIVE_VOICES = { marin: 'Marin · mujer', cedar: 'Cedar · hombre', coral: 'Coral · mujer', sage: 'Sage · mujer', shimmer: 'Shimmer · mujer', ballad: 'Ballad · hombre', ash: 'Ash · hombre', verse: 'Verse · hombre', alloy: 'Alloy · neutra', echo: 'Echo · hombre' };
 let liveVoice = false;       // the server offers live voice
+let liveMode = false;        // ...over GPT-Live (/v1/live/sessions) instead of the older Realtime API
 let call = null;             // the open live connection, if any
-
-function useLiveVoices(voices) {
-  liveVoice = true;
-  voiceSelect.innerHTML = '';
-  for (const voice of voices) { const option = new Option(LIVE_VOICES[voice] || voice, voice); option.dataset.article = /hombre/.test(option.text) ? 'el' : 'la'; voiceSelect.add(option); }
-  try { const saved = localStorage.getItem('liveVoice'); if (saved && voices.includes(saved)) voiceSelect.value = saved; } catch { /* default voice */ }
-}
 
 function endCall() {
   const open = call;
   call = null;
   if (!open) return;
-  clearTimeout(open.idle); cancelAnimationFrame(open.frame);
+  clearTimeout(open.idle); clearTimeout(open.quiet); cancelAnimationFrame(open.frame);
+  // GPT-Live bills while the session is open: ask it to close before dropping the connection.
+  if (open.live && open.channel.readyState === 'open') { try { open.channel.send(JSON.stringify({ type: 'session.close', event_id: eventId() })); } catch { /* closing anyway */ } }
   try { open.channel.close(); } catch { /* already closed */ }
   open.capture.getTracks().forEach(track => track.stop());
   open.meter?.close().catch(() => {});
@@ -483,6 +468,136 @@ async function startCall(currentSession) {
   return true;
 }
 
+// ───────── GPT-Live (full-duplex voice) ─────────
+// GPT-Live listens and speaks at the same time and decides by itself when it is its turn, so it
+// sounds more like a person on the phone. The server opens the session with our offer; look-ups go
+// to a backend text model, which asks the browser to run the same tools as before.
+const eventId = () => `evt_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+async function runTool(name, rawArguments) {
+  let text = 'No se pudo consultar la información en este momento.';
+  try {
+    const args = typeof rawArguments === 'string' ? JSON.parse(rawArguments || '{}') : (rawArguments || {});
+    if (name === 'identificar_cliente_demo') {
+      const data = await postJson('/api/demo/identify', { dato: args.dato || '' });
+      text = data.text || text;
+      if (data.found) showAccount(data.view);
+    } else if (name === 'simular_paquete') {
+      const data = await postJson('/api/demo/pack', { gigas: args.gigas, id: demoAccount?.id });
+      text = data.text || text;
+      if (data.ok) showPack(data.pack);
+    } else {
+      const data = await postJson('/api/search', { question: args.consulta || '', thread: history.slice(-4).map(entry => entry.content).join(' ') });
+      text = data.text || text;
+    }
+  } catch { /* the model is told the lookup failed */ }
+  return text;
+}
+
+async function startLiveCall(currentSession) {
+  const stillWanted = () => active && currentSession === session;
+  let capture;
+  try {
+    capture = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+  } catch (error) {
+    if (stillWanted()) { stop(); show('idle', error.name === 'NotAllowedError' ? 'Permití el micrófono para conversar' : 'No pude abrir el micrófono', 'Después tocá el círculo'); }
+    return true;
+  }
+  if (!stillWanted()) { capture.getTracks().forEach(track => track.stop()); return true; }
+  const connection = new RTCPeerConnection();
+  const player = new Audio();
+  player.autoplay = true;
+  // The data channel must exist before the offer is made.
+  const channel = connection.createDataChannel('oai-events');
+  const open = call = { live: true, connection, channel, capture, player, idle: 0, quiet: 0, frame: 0, meter: null, heard: '', said: '', speaking: false, answered: new Set() };
+  const send = event => { if (channel.readyState === 'open') channel.send(JSON.stringify({ event_id: eventId(), ...event })); };
+  const touch = () => { clearTimeout(open.idle); open.idle = setTimeout(() => { if (call === open) { stop(); show('idle', 'Tocá para conversar', 'Pausé la conversación por inactividad'); } }, 180000); };
+  // What each side says arrives in pieces; a piece is kept once the other side starts talking.
+  const keepHeard = () => { if (open.heard.trim()) history.push({ role: 'user', content: open.heard.trim() }); open.heard = ''; };
+  const keepSaid = () => { if (open.said.trim()) history.push({ role: 'assistant', content: open.said.trim() }); open.said = ''; };
+  const greeting = !history.length;
+  // The microphone stays closed during the welcome, so the room or the speakers do not cut it off.
+  open.listen = () => capture.getTracks().forEach(track => { track.enabled = true; });
+  try {
+    connection.ontrack = event => {
+      player.srcObject = event.streams[0];
+      player.play().catch(error => { if (error.name === 'NotAllowedError' && call === open) { stop(); show('idle', 'Tocá para conversar'); } });
+    };
+    capture.getTracks().forEach(track => { track.enabled = !greeting; connection.addTrack(track, capture); });
+    if (greeting) setTimeout(() => open.listen(), 12000);
+    await connection.setLocalDescription(await connection.createOffer());
+    // The offer goes out whole, with its network candidates, so wait for them (briefly).
+    await new Promise(resolve => {
+      if (connection.iceGatheringState === 'complete') return resolve();
+      const done = () => { if (connection.iceGatheringState === 'complete') resolve(); };
+      connection.addEventListener('icegatheringstatechange', done);
+      setTimeout(resolve, 2500);
+    });
+    const accountText = demoAccount ? await postJson('/api/demo/identify', { id: demoAccount.id }).then(data => data.text || '').catch(() => '') : '';
+    const response = await fetch('/api/live/session', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: connection.localDescription.sdp, history: history.slice(-10), greeting: greeting ? greetingText() : '', account: accountText }) });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.sdp) throw new Error(data.error || 'sin sesión');
+    await connection.setRemoteDescription({ type: 'answer', sdp: data.sdp });
+    if (call !== open || !stillWanted()) { if (call === open) endCall(); return true; }
+  } catch {
+    if (call === open) endCall();
+    return false;
+  }
+
+  channel.onmessage = async message => {
+    if (call !== open) return;
+    let event;
+    try { event = JSON.parse(message.data); } catch { return; }
+    if (event.type === 'session.started') { show(greeting ? 'thinking' : 'listening', greeting ? 'Un momento' : 'Te escucho'); touch(); }
+    else if (event.type === 'session.input_transcript.delta') {
+      if (open.said) keepSaid();
+      open.heard += event.delta || '';
+      touch(); if (!open.speaking) show('listening', 'Te escucho');
+    } else if (event.type === 'session.output_transcript.delta') {
+      if (open.heard) keepHeard();
+      open.said += event.delta || '';
+      touch();
+      // There is no "finished speaking" event: the assistant is taken as done once its words stop.
+      if (!open.speaking) { open.speaking = true; show('speaking', 'Podés interrumpirme hablando'); }
+      clearTimeout(open.quiet);
+      open.quiet = setTimeout(() => { if (call !== open) return; open.speaking = false; open.listen(); show('listening', 'Te escucho'); }, 1500);
+    } else if (event.type === 'response.event') {
+      // The backend asked for one of our tools: run it, return the result and let it continue.
+      const inner = event.event || {};
+      const item = inner.item || inner.output_item || {};
+      if (inner.type !== 'response.output_item.done' || item.type !== 'function_call' || !item.call_id || open.answered.has(item.call_id)) return;
+      open.answered.add(item.call_id);
+      show('thinking', 'Buscando');
+      const output = await runTool(item.name, item.arguments);
+      if (call !== open) return;
+      send({ type: 'response.item.create', item: { type: 'function_call_output', call_id: item.call_id, output: JSON.stringify({ resultado: output }) } });
+      send({ type: 'response.create' });
+    } else if (event.type === 'session.closed') {
+      keepHeard(); keepSaid();
+      if (call === open) { stop(); show('idle', 'Tocá para conversar', event.reason === 'expired' ? 'Se terminó el tiempo de la conversación' : ''); }
+    } else if (event.type === 'error') console.warn('voz en vivo:', event.error?.code || event.error?.message || event);
+  };
+  connection.onconnectionstatechange = () => {
+    if (call === open && ['failed', 'closed', 'disconnected'].includes(connection.connectionState)) { stop(); show('idle', 'Tocá para conversar', 'Se cortó la conexión'); }
+  };
+  try {
+    open.meter = new AudioContext();
+    const analyser = open.meter.createAnalyser(); analyser.fftSize = 1024;
+    open.meter.createMediaStreamSource(capture).connect(analyser);
+    const levels = new Float32Array(analyser.fftSize);
+    const draw = () => {
+      if (call !== open) return;
+      analyser.getFloatTimeDomainData(levels);
+      orb.style.setProperty('--voice-energy', Math.min(Math.sqrt(levels.reduce((total, value) => total + value * value, 0) / levels.length) * 6, .15));
+      open.frame = requestAnimationFrame(draw);
+    };
+    draw();
+  } catch { /* the conversation works without the animation */ }
+  show('listening', 'Conectando');
+  return true;
+}
+
 // ───────── Demo accounts ─────────
 // Five made-up customer accounts show what personal service would look like: the person names a
 // demo number or picks one on screen, and a card shows the line, data, balance and bill.
@@ -535,7 +650,9 @@ accountSelect.addEventListener('change', async () => {
   if (!data?.found) return;
   showAccount(data.view);
   // In a live conversation the model is told which account was picked and greets that person.
-  if (call?.channel.readyState === 'open') {
+  if (call?.live && call.channel.readyState === 'open') {
+    call.channel.send(JSON.stringify({ type: 'session.instructions.append', event_id: eventId(), delegation_id: null, content: `La persona eligió en la pantalla la cuenta de demostración de ${data.view.name} (${data.view.phone}). Saludala por su nombre en una frase corta, aclarale que son datos de demostración y preguntale qué quiere consultar. Para los datos de su línea pedí identificar_cliente_demo con "${data.view.phone}".` }));
+  } else if (call?.channel.readyState === 'open') {
     call.channel.send(JSON.stringify({ type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: `La persona eligió en la pantalla esta cuenta de demostración. Usala para todo lo que pregunte sobre su línea:\n${data.text}` }] } }));
     call.channel.send(JSON.stringify({ type: 'response.create', response: { instructions: 'Saludá a la persona por su nombre en una frase corta, aclará en pocas palabras que son datos de demostración, mencioná su alerta más importante si tiene una y preguntale qué quiere consultar.' } }));
   }
@@ -544,7 +661,7 @@ accountSelect.addEventListener('change', async () => {
 // The greeting is one of the prompts kept in the database; this text is only the fallback.
 let greetingTemplate = 'Hola, {saludo}. Bienvenido, soy {articulo} asistente virtual de Personal. Te ayudo con planes, equipos y, en esta demostración, con los datos de tu línea. ¿En qué puedo ayudarte?';
 const greetingLoaded = fetch('/api/config').then(response => response.json())
-  .then(config => { if (config.greeting) greetingTemplate = config.greeting; if (config.realtime && window.RTCPeerConnection) useLiveVoices(config.realtimeVoices); }).catch(() => {});
+  .then(config => { if (config.greeting) greetingTemplate = config.greeting; if (config.realtime && window.RTCPeerConnection) { liveVoice = true; liveMode = Boolean(config.live); } }).catch(() => {});
 
 function greetingText() {
   const hour = new Date().getHours();
@@ -596,7 +713,7 @@ async function start() {
   if (active) return;
   active = true; const currentSession = ++session;
   show('listening', 'Activando el micrófono');
-  if (liveVoice && await startCall(currentSession)) return;
+  if (liveVoice && await (liveMode ? startLiveCall(currentSession) : startCall(currentSession))) return;
   if (!active || currentSession !== session) return;
   fetch('/api/warm', { method: 'POST' }).catch(() => {});
   try {

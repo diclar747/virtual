@@ -74,8 +74,15 @@ const ROUTER_TTS_MODEL = process.env.ROUTER_TTS_MODEL || '';
 // up for it. Without the key everything below falls back to transcribe, answer and voice in turns.
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 // The mini model misread about a quarter of the prices aloud; the full one got them right.
-const OPENAI_REALTIME_MODEL = process.env.OPENAI_REALTIME_MODEL || 'gpt-realtime-2.1';
-const REALTIME_VOICES = ['marin', 'cedar', 'coral', 'sage', 'shimmer', 'ballad', 'ash', 'verse', 'alloy', 'echo'];
+const OPENAI_REALTIME_MODEL = process.env.OPENAI_REALTIME_MODEL || 'gpt-live-1.1';
+// GPT-Live models (full duplex, more natural turn taking) use their own endpoint, /v1/live/sessions;
+// any other model name keeps the older Realtime flow below.
+const LIVE_MODE = /^gpt-live/.test(OPENAI_REALTIME_MODEL);
+// One fixed voice, no picker: calandria is a natural female Spanish voice with a Rioplatense accent,
+// the closest of the GPT-Live Spanish voices to Paraguay. Realtime models keep "marin".
+const LIVE_VOICE = process.env.OPENAI_REALTIME_VOICE || (LIVE_MODE ? 'calandria' : 'marin');
+// GPT-Live hands look-ups to a text model; that model calls our tools and the voice says the result.
+const LIVE_BACKEND_MODEL = process.env.OPENAI_LIVE_BACKEND_MODEL || 'gpt-6-luna';
 
 // Rewrites written shorthand into what a person would say aloud, so the voice does not spell symbols.
 function speechText(text) {
@@ -362,13 +369,23 @@ function allowSession(req) {
   return true;
 }
 
+const VOICE_TOOLS = [{ type: "function", name: "buscar_informacion",
+    description: "Busca en la información publicada por Personal (su web y su tienda online): productos, precios, cuotas con tarjeta, bancos, fichas técnicas, planes, packs, internet hogar, Flow, roaming, portabilidad, servicios, envíos, formas de pago y ayuda de soporte. Devuelve los textos más relacionados.",
+    parameters: { type: "object", properties: { consulta: { type: "string", description: "Lo que hay que buscar, con el nombre del producto o servicio del que se habla. Ejemplo: 'Samsung Galaxy A16 cuotas tarjeta Itaú'." } }, required: ["consulta"] } },
+  { type: "function", name: "identificar_cliente_demo",
+    description: "Busca una cuenta de DEMOSTRACIÓN (datos ficticios) por número de teléfono de prueba, código de cédula de prueba o nombre, y devuelve su plan, internet contratado, consumido y disponible con el porcentaje usado, saldo, factura, vencimiento, estado y alertas. Usala cuando la persona dé su número o código de demostración o quiera consultar su línea, saldo, gigas o factura.",
+    parameters: { type: "object", properties: { dato: { type: "string", description: "Lo que dijo la persona para identificarse, tal cual: número, código de cédula de prueba o nombre. Ejemplo: '0975 000 001' o 'DEMO-CI-003'." } }, required: ["dato"] } },
+  { type: "function", name: "simular_paquete",
+    description: "Simula la compra de un paquete extra de internet de la demostración (2, 5, 10 o 20 GB) para la cuenta de demostración identificada. No activa ni cobra nada: devuelve una confirmación simulada.",
+    parameters: { type: "object", properties: { gigas: { type: "number", description: "Gigas del paquete: 2, 5, 10 o 20." } }, required: ["gigas"] } }];
+
 // Creates a live voice session and returns its short-lived credential. The real key never
 // leaves the server; the browser uses the credential to connect straight to the model.
 async function handleRealtimeSession(req, res) {
   if (!OPENAI_API_KEY) return json(res, 503, { error: "La voz en vivo no está configurada." });
   if (!allowSession(req)) return json(res, 429, { error: "Demasiadas conversaciones seguidas. Probá de nuevo en un rato." });
   const input = await readJson(req).catch(() => ({}));
-  const voice = REALTIME_VOICES.includes(input.voice) ? input.voice : REALTIME_VOICES[0];
+  const voice = LIVE_VOICE;
   const prices = db.overview();
   const instructions = `${prompts.realtime}${prices ? `\n\n## Resumen de precios vigentes\n${amountsInWords(prices)}` : ""}`;
   const response = await fetch("https://api.openai.com/v1/realtime/client_secrets", {
@@ -381,21 +398,58 @@ async function handleRealtimeSession(req, res) {
           turn_detection: { type: "semantic_vad", eagerness: "high", create_response: true, interrupt_response: true } },
         output: { voice },
       },
-      tools: [{ type: "function", name: "buscar_informacion",
-        description: "Busca en la información publicada por Personal (su web y su tienda online): productos, precios, cuotas con tarjeta, bancos, fichas técnicas, planes, packs, internet hogar, Flow, roaming, portabilidad, servicios, envíos, formas de pago y ayuda de soporte. Devuelve los textos más relacionados.",
-        parameters: { type: "object", properties: { consulta: { type: "string", description: "Lo que hay que buscar, con el nombre del producto o servicio del que se habla. Ejemplo: 'Samsung Galaxy A16 cuotas tarjeta Itaú'." } }, required: ["consulta"] } },
-      { type: "function", name: "identificar_cliente_demo",
-        description: "Busca una cuenta de DEMOSTRACIÓN (datos ficticios) por número de teléfono de prueba, código de cédula de prueba o nombre, y devuelve su plan, internet contratado, consumido y disponible con el porcentaje usado, saldo, factura, vencimiento, estado y alertas. Usala cuando la persona dé su número o código de demostración o quiera consultar su línea, saldo, gigas o factura.",
-        parameters: { type: "object", properties: { dato: { type: "string", description: "Lo que dijo la persona para identificarse, tal cual: número, código de cédula de prueba o nombre. Ejemplo: '0975 000 001' o 'DEMO-CI-003'." } }, required: ["dato"] } },
-      { type: "function", name: "simular_paquete",
-        description: "Simula la compra de un paquete extra de internet de la demostración (2, 5, 10 o 20 GB) para la cuenta de demostración identificada. No activa ni cobra nada: devuelve una confirmación simulada.",
-        parameters: { type: "object", properties: { gigas: { type: "number", description: "Gigas del paquete: 2, 5, 10 o 20." } }, required: ["gigas"] } }],
+      tools: VOICE_TOOLS,
       tool_choice: "auto",
     } }),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.value) return json(res, 502, { error: data.error?.message || "No se pudo iniciar la voz en vivo." });
   json(res, 200, { value: data.value, model: OPENAI_REALTIME_MODEL, voice });
+}
+
+// GPT-Live: the browser sends its WebRTC offer here and this server opens the session with the real
+// key, so the key never leaves the server. The look-ups go to a backend text model ("delegation")
+// that calls the same tools as before; the browser runs them and returns the results.
+async function handleLiveSession(req, res) {
+  if (!OPENAI_API_KEY) return json(res, 503, { error: "La voz en vivo no está configurada." });
+  if (!allowSession(req)) return json(res, 429, { error: "Demasiadas conversaciones seguidas. Probá de nuevo en un rato." });
+  const input = await readJson(req).catch(() => ({}));
+  if (typeof input.sdp !== "string" || !input.sdp.includes("v=0") || input.sdp.length > 60000) return json(res, 400, { error: "Oferta de conexión inválida." });
+  const prices = db.overview();
+  const instructions = `${prompts.realtime}${prices ? `\n\n## Resumen de precios vigentes\n${amountsInWords(prices)}` : ""}
+
+## Cuándo pedir ayuda a tu equipo
+Respondé vos misma saludos, aclaraciones y lo que ya está en estas instrucciones o en la charla. Pedí ayuda a tu equipo (el backend) cuando haga falta buscar algo que no tenés acá (fichas, cuotas, bancos, servicios, soporte), identificar una cuenta de demostración por número, código o nombre, o simular la compra de un paquete. Mientras esperás, decí algo breve y natural como "Dame un segundito que me fijo".`;
+  // Earlier turns (coming back to the app) and the welcome go in as starting context.
+  const turns = (Array.isArray(input.history) ? input.history : []).slice(-10)
+    .filter((entry) => entry && ["user", "assistant"].includes(entry.role) && typeof entry.content === "string" && entry.content.trim())
+    .map((entry) => ({ type: "message", role: entry.role, content: [{ type: entry.role === "user" ? "input_text" : "output_text", text: entry.content.slice(0, 2000) }] }));
+  const opening = typeof input.greeting === "string" && input.greeting.trim()
+    ? [{ type: "message", role: "developer", content: [{ type: "input_text", text: `Saludá ahora diciendo exactamente esto, con calidez y nada más: "${input.greeting.slice(0, 400)}". Después hacé una pausa y escuchá.` }] }]
+    : [];
+  const account = typeof input.account === "string" && input.account.trim()
+    ? [{ type: "message", role: "developer", content: [{ type: "input_text", text: `La persona eligió en la pantalla esta cuenta de demostración. Usala para todo lo que pregunte sobre su línea:\n${input.account.slice(0, 3000)}` }] }]
+    : [];
+  const response = await fetch("https://api.openai.com/v1/live/sessions", {
+    method: "POST", signal: AbortSignal.timeout(20000),
+    headers: { Authorization: `Bearer ${OPENAI_API_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session: {
+        model: OPENAI_REALTIME_MODEL, instructions,
+        audio: { output: { voice: LIVE_VOICE } },
+        input: [...turns, ...account, ...opening],
+        delegation: { type: "responses", responses: {
+          model: LIVE_BACKEND_MODEL,
+          instructions: "Sos el equipo de apoyo de la asistente de voz de Personal Paraguay. Usá las herramientas para buscar la información, identificar la cuenta de demostración o simular el paquete que pide la persona, y devolvé solo los datos necesarios para responder, breves y exactos, en español. Los montos copialos tal cual vienen escritos en palabras. No inventes nada que no esté en lo que devuelven las herramientas.",
+          tools: VOICE_TOOLS, tool_choice: "auto", parallel_tool_calls: false,
+        } },
+      },
+      transport: { type: "webrtc", sdp: input.sdp },
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.transport?.sdp) return json(res, 502, { error: data.error?.message || "No se pudo iniciar la voz en vivo." });
+  json(res, 200, { sdp: data.transport.sdp, id: data.session?.id, model: OPENAI_REALTIME_MODEL, voice: LIVE_VOICE });
 }
 
 // The model kept offering extra packs at the end of every answer when the list was always in
@@ -610,8 +664,9 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': audio.length, 'Cache-Control': 'no-store' });
       return res.end(audio);
     }
-    if (req.method === "GET" && url.pathname === "/api/config") return json(res, 200, { greeting: prompts.greeting, realtime: Boolean(OPENAI_API_KEY), realtimeVoices: REALTIME_VOICES });
+    if (req.method === "GET" && url.pathname === "/api/config") return json(res, 200, { greeting: prompts.greeting, realtime: Boolean(OPENAI_API_KEY), live: Boolean(OPENAI_API_KEY) && LIVE_MODE, voice: LIVE_VOICE });
     if (req.method === "POST" && url.pathname === "/api/realtime/session") return await handleRealtimeSession(req, res);
+    if (req.method === "POST" && url.pathname === "/api/live/session") return await handleLiveSession(req, res);
     if (req.method === "POST" && url.pathname === "/api/search") return await handleSearch(req, res);
     if (req.method === "GET" && url.pathname === "/api/demo/clients") return json(res, 200, { clients: demoAccounts.map((client) => ({ id: client.id, name: client.name, phone: client.phone, cedula: client.cedula })) });
     if (req.method === "POST" && url.pathname === "/api/demo/identify") return await handleDemoIdentify(req, res);
