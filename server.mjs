@@ -440,7 +440,7 @@ Respondé vos misma saludos, aclaraciones y lo que ya está en estas instruccion
         input: [...turns, ...account, ...opening],
         delegation: { type: "responses", responses: {
           model: LIVE_BACKEND_MODEL,
-          instructions: "Sos el equipo de apoyo de la asistente de voz de Personal Paraguay. Usá las herramientas para buscar la información, identificar la cuenta de demostración o simular el paquete que pide la persona, y devolvé solo los datos necesarios para responder, breves y exactos, en español. Los montos copialos tal cual vienen escritos en palabras. No inventes nada que no esté en lo que devuelven las herramientas.",
+          instructions: `Sos el equipo de apoyo de la asistente de voz de Personal Paraguay. Usá las herramientas para buscar la información, identificar la cuenta de demostración o simular el paquete que pide la persona, y devolvé solo los datos necesarios para responder, breves y exactos, en español de Paraguay con voseo. Los montos copialos tal cual vienen escritos en palabras. No inventes nada que no esté en este resumen o en lo que devuelven las herramientas. Si el resumen de precios ya tiene el dato, respondé sin buscar. Si un equipo no está en la tienda, decilo y ofrecé el más parecido que sí esté.${prices ? `\n\n## Resumen de precios vigentes\n${amountsInWords(prices)}` : ""}`,
           tools: VOICE_TOOLS, tool_choice: "auto", parallel_tool_calls: false,
         } },
       },
